@@ -27,6 +27,9 @@ DEBOUNCE_SECONDS = int(os.environ.get("DEBOUNCE_SECONDS", "90"))
 # messages a human must see. Empty means no cap.
 _PRIORITY_LEVELS = {"min": 1, "low": 2, "default": 3, "high": 4, "urgent": 5, "max": 5,
                     "1": 1, "2": 2, "3": 3, "4": 4, "5": 5}
+# A file named after a container in this dir means its stop is deliberate
+# (e.g. a scheduler pausing it): no stopped/started alert for that cycle.
+EXPECTED_STOP_DIR = os.environ.get("EXPECTED_STOP_DIR", "")
 NTFY_MAX_PRIORITY = os.environ.get("NTFY_MAX_PRIORITY", "").strip().lower()
 if NTFY_MAX_PRIORITY and NTFY_MAX_PRIORITY not in _PRIORITY_LEVELS:
     raise SystemExit(f"Invalid NTFY_MAX_PRIORITY: {NTFY_MAX_PRIORITY!r}")
@@ -180,6 +183,71 @@ def snapshot(docker):
     return state
 
 
+def stop_expected(name):
+    return bool(EXPECTED_STOP_DIR) and os.path.exists(os.path.join(EXPECTED_STOP_DIR, name))
+
+
+def process_events(events, now, pending_stops, restart_grace, expected_down):
+    """Apply debounce to one poll's events; return the notifications to send.
+
+    Mutates pending_stops (name -> (timestamp, prev_health)) and
+    restart_grace (name -> timestamp) and expected_down (names stopped on
+    purpose, see EXPECTED_STOP_DIR) across polls.
+    """
+    out = []
+    for event_type, name, detail in events:
+        if event_type == "started" and name in expected_down:
+            expected_down.discard(name)
+            restart_grace[name] = now
+            print(f"[expected] {name} back after deliberate stop — suppressed")
+            continue
+
+        if event_type == "stopped" and DEBOUNCE_SECONDS == 0 and stop_expected(name):
+            expected_down.add(name)
+            print(f"[expected] {name} stopped on purpose — suppressed")
+            continue
+
+        if DEBOUNCE_SECONDS > 0 and event_type == "stopped":
+            pending_stops[name] = (now, detail)
+            print(f"[debounce] {name} stopped — holding {DEBOUNCE_SECONDS}s")
+            continue
+
+        if DEBOUNCE_SECONDS > 0 and event_type == "started" and name in pending_stops:
+            del pending_stops[name]
+            restart_grace[name] = now
+            print(f"[debounce] {name} restarted — suppressed stopped/started")
+            continue
+
+        if DEBOUNCE_SECONDS > 0 and event_type == "changed" and name in restart_grace:
+            if now - restart_grace[name] < DEBOUNCE_SECONDS:
+                print(f"[debounce] {name} health change during restart — suppressed")
+                continue
+            del restart_grace[name]
+
+        title, message, priority, tags = format_event(event_type, name, detail)
+        print(f"[event] {title}: {message}")
+        out.append((title, message, priority, tags))
+
+    expired = [
+        (n, detail)
+        for n, (stop_time, detail) in pending_stops.items()
+        if now - stop_time >= DEBOUNCE_SECONDS
+    ]
+    for name, detail in expired:
+        del pending_stops[name]
+        if stop_expected(name):
+            expected_down.add(name)
+            print(f"[expected] {name} stopped on purpose — suppressed")
+            continue
+        title, message, priority, tags = format_event("stopped", name, detail)
+        print(f"[event] {title}: {message} (after debounce)")
+        out.append((title, message, priority, tags))
+
+    for n in [n for n, t in restart_grace.items() if now - t >= DEBOUNCE_SECONDS]:
+        del restart_grace[n]
+    return out
+
+
 def main():
     print(f"Lookout starting — polling every {POLL_INTERVAL}s")
     print(f"  Docker: {DOCKER_SOCKET}")
@@ -205,6 +273,7 @@ def main():
     running = True
     pending_stops = {}   # name -> (timestamp, prev_health)
     restart_grace = {}   # name -> timestamp
+    expected_down = set()  # names stopped on purpose (EXPECTED_STOP_DIR)
 
     def handle_signal(signum, frame):
         nonlocal running
@@ -231,46 +300,11 @@ def main():
             )
             continue
 
-        now = time.time()
         events = diff_states(prev_state, curr_state)
-
-        for event_type, name, detail in events:
-            if DEBOUNCE_SECONDS > 0 and event_type == "stopped":
-                pending_stops[name] = (now, detail)
-                print(f"[debounce] {name} stopped — holding {DEBOUNCE_SECONDS}s")
-                continue
-
-            if DEBOUNCE_SECONDS > 0 and event_type == "started" and name in pending_stops:
-                del pending_stops[name]
-                restart_grace[name] = now
-                print(f"[debounce] {name} restarted — suppressed stopped/started")
-                continue
-
-            if DEBOUNCE_SECONDS > 0 and event_type == "changed" and name in restart_grace:
-                if now - restart_grace[name] < DEBOUNCE_SECONDS:
-                    print(f"[debounce] {name} health change during restart — suppressed")
-                    continue
-                del restart_grace[name]
-
-            title, message, priority, tags = format_event(event_type, name, detail)
-            print(f"[event] {title}: {message}")
+        for title, message, priority, tags in process_events(
+            events, time.time(), pending_stops, restart_grace, expected_down
+        ):
             notify(title, message, priority=priority, tags=tags)
-
-        expired = [
-            (n, detail)
-            for n, (stop_time, detail) in pending_stops.items()
-            if now - stop_time >= DEBOUNCE_SECONDS
-        ]
-        for name, detail in expired:
-            del pending_stops[name]
-            title, message, priority, tags = format_event("stopped", name, detail)
-            print(f"[event] {title}: {message} (after debounce)")
-            notify(title, message, priority=priority, tags=tags)
-
-        restart_grace = {
-            n: t for n, t in restart_grace.items()
-            if now - t < DEBOUNCE_SECONDS
-        }
 
         prev_state = curr_state
 

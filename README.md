@@ -44,6 +44,8 @@ Notifications go to any [ntfy](https://ntfy.sh) server — self-hosted or ntfy.s
 | `WATCH_FILTER` | _(empty = all)_ | Comma-separated container names to watch |
 | `WATCH_STOPPED` | `false` | Include stopped containers in monitoring |
 | `NOTIFY_ON_START` | `false` | Send a summary notification on startup |
+| `DEBOUNCE_SECONDS` | `90` | Hold a stop this long; a restart inside the window sends nothing |
+| `EXPECTED_STOP_DIR` | _(none)_ | Directory (mounted into the container) where a file named after a container marks its stop as deliberate, e.g. a scheduler pausing it. That stop and the following start send no alert. Remove the file when the pause ends |
 
 ## Docker Compose
 

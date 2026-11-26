@@ -250,3 +250,53 @@ class TestCapPriority(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestExpectedStops(unittest.TestCase):
+    """A file named after the container in EXPECTED_STOP_DIR means "stopped on purpose"."""
+
+    def setUp(self):
+        import tempfile
+        self._orig = (lookout.DEBOUNCE_SECONDS, lookout.EXPECTED_STOP_DIR)
+        self.dir = tempfile.mkdtemp()
+        lookout.DEBOUNCE_SECONDS = 90
+        lookout.EXPECTED_STOP_DIR = self.dir
+        self.pending, self.grace, self.expected = {}, {}, set()
+
+    def tearDown(self):
+        import shutil
+        lookout.DEBOUNCE_SECONDS, lookout.EXPECTED_STOP_DIR = self._orig
+        shutil.rmtree(self.dir)
+
+    def poll(self, events, now):
+        return lookout.process_events(events, now, self.pending, self.grace, self.expected)
+
+    def mark(self, name):
+        open(f"{self.dir}/{name}", "w").close()
+
+    def test_expected_stop_and_start_are_silent(self):
+        self.mark("ml")
+        self.assertEqual(self.poll([("stopped", "ml", "healthy")], 1000.0), [])
+        self.assertEqual(self.poll([], 1100.0), [])  # past debounce: still silent
+        import os
+        os.remove(f"{self.dir}/ml")  # hold script removes the marker after docker start
+        self.assertEqual(self.poll([("started", "ml", "running")], 5000.0), [])
+        self.assertEqual(self.poll([("changed", "ml", "starting -> healthy")], 5030.0), [])
+
+    def test_unmarked_stop_still_alerts(self):
+        self.mark("other")
+        self.poll([("stopped", "ml", "healthy")], 1000.0)
+        out = self.poll([], 1100.0)
+        self.assertEqual([t for t, *_ in out], ["Container stopped: ml"])
+
+    def test_start_after_unexpected_stop_still_alerts(self):
+        self.poll([("stopped", "ml", "healthy")], 1000.0)
+        self.poll([], 1100.0)
+        out = self.poll([("started", "ml", "running")], 5000.0)
+        self.assertEqual([t for t, *_ in out], ["Container started: ml"])
+
+    def test_no_dir_configured_alerts(self):
+        lookout.EXPECTED_STOP_DIR = ""
+        self.mark("ml")
+        self.poll([("stopped", "ml", "healthy")], 1000.0)
+        self.assertEqual(len(self.poll([], 1100.0)), 1)
