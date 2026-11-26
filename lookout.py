@@ -196,7 +196,8 @@ def process_events(events, now, pending_stops, restart_grace, expected_down):
     """
     out = []
     for event_type, name, detail in events:
-        if event_type == "started" and name in expected_down:
+        # The marker also covers a start Lookout didn't see the stop for (it restarted during the hold).
+        if event_type == "started" and (name in expected_down or stop_expected(name)):
             expected_down.discard(name)
             restart_grace[name] = now
             print(f"[expected] {name} back after deliberate stop — suppressed")

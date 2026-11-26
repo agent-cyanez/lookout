@@ -279,9 +279,16 @@ class TestExpectedStops(unittest.TestCase):
         self.assertEqual(self.poll([("stopped", "ml", "healthy")], 1000.0), [])
         self.assertEqual(self.poll([], 1100.0), [])  # past debounce: still silent
         import os
-        os.remove(f"{self.dir}/ml")  # hold script removes the marker after docker start
+        os.remove(f"{self.dir}/ml")  # marker gone before the start: expected_down alone covers it
         self.assertEqual(self.poll([("started", "ml", "running")], 5000.0), [])
         self.assertEqual(self.poll([("changed", "ml", "starting -> healthy")], 5030.0), [])
+
+    def test_start_while_marked_is_silent_after_lookout_restart(self):
+        # Lookout restarted during the hold: expected_down is empty, but the marker is still there
+        # when the container comes back (the hold script clears it a run after the start).
+        self.mark("ml")
+        self.assertEqual(self.poll([("started", "ml", "running")], 5000.0), [])
+        self.assertEqual(self.poll([("changed", "ml", "running -> healthy")], 5030.0), [])
 
     def test_unmarked_stop_still_alerts(self):
         self.mark("other")
